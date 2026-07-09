@@ -13,6 +13,7 @@ flip pending → running, and finishes with ``complete_handoff`` or
 from __future__ import annotations
 
 import time
+import queue
 
 import pytest
 
@@ -200,3 +201,72 @@ class TestHandoffCommandRegistration:
         assert cmd is not None
         assert cmd.cli_only is True
         assert "handoff" not in GATEWAY_KNOWN_COMMANDS
+
+    def test_wrap_command_registered(self):
+        from hermes_cli.commands import resolve_command, GATEWAY_KNOWN_COMMANDS
+
+        cmd = resolve_command("wrap")
+
+        assert cmd is not None
+        assert cmd.name == "wrap"
+        assert cmd.category == "Session"
+        assert cmd.cli_only is True
+        assert "wrap" not in GATEWAY_KNOWN_COMMANDS
+        assert resolve_command("handoffnote") is None
+
+
+class TestWrapCommand:
+    """Local wrap slash-command checks."""
+
+    def test_parser_supports_new_alias_and_strips_cli_flag(self):
+        from cli import HermesCLI
+
+        assert HermesCLI._wrap_args('/wrap --new --title "Next up"') == (
+            "new",
+            ["--title", "Next up"],
+        )
+        assert HermesCLI._wrap_args('/wrap new --title "Next up"') == (
+            "new",
+            ["--title", "Next up"],
+        )
+
+    def test_process_command_runs_generator_and_queues_new_session(self, tmp_path, monkeypatch):
+        from cli import HermesCLI
+
+        root = tmp_path / ".hermes"
+        script_dir = root / "scripts"
+        script_dir.mkdir(parents=True)
+        note_path = root / "handoffs" / "latest.md"
+        script = script_dir / "handoff.py"
+        script.write_text(
+            r"""
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[sys.argv.index('--hermes-home') + 1])
+out = root / 'handoffs' / 'latest.md'
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text('SESSION HANDOFF\nTitle: Stub continuation\n\nResume prompt:\ncontinue\n', encoding='utf-8')
+print(f'wrote {out}')
+""".strip(),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "pro"))
+        monkeypatch.setenv("HERMES_PROFILE", "pro")
+
+        cli = HermesCLI.__new__(HermesCLI)
+        cli._pending_input = queue.Queue()
+        calls = []
+
+        def fake_new_session(silent=False, title=None):
+            calls.append({"title": title, "silent": silent})
+
+        cli.new_session = fake_new_session
+
+        assert cli.process_command('/wrap --new --title "Ignored by stub"') is True
+
+        assert note_path.exists()
+        assert calls == [{"title": "Stub continuation", "silent": False}]
+        queued = cli._pending_input.get_nowait()
+        assert queued.startswith("SESSION HANDOFF")
+        assert "Title: Stub continuation" in queued

@@ -29,6 +29,8 @@ import shutil
 import sys
 import json
 import re
+import shlex
+import subprocess
 import concurrent.futures
 import base64
 import atexit
@@ -8302,6 +8304,139 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         if result.success and result.requires_new_session:
             _cprint("    Tip: `/reset` starts a new session immediately.")
 
+    @staticmethod
+    def _wrap_args(cmd_original: str) -> tuple[str, list[str]]:
+        """Parse ``/wrap`` args into generator mode and args."""
+        raw_args = cmd_original.split(None, 1)[1] if len(cmd_original.split(None, 1)) > 1 else ""
+        try:
+            args = shlex.split(raw_args)
+        except ValueError as e:
+            raise ValueError(f"Invalid /wrap arguments: {e}") from e
+
+        if args and args[0].lower() in {"note", "new", "start"}:
+            return args[0].lower(), args[1:]
+
+        mode = "note"
+        cleaned: list[str] = []
+        for arg in args:
+            lowered = arg.lower()
+            if lowered in {"--new", "--start"}:
+                mode = "new" if lowered == "--new" else "start"
+                continue
+            cleaned.append(arg)
+        return mode, cleaned
+
+    @staticmethod
+    def _wrap_root_home(hermes_home: Path) -> Path:
+        if hermes_home.parent.name == "profiles":
+            return hermes_home.parent.parent
+        return hermes_home
+
+    @staticmethod
+    def _wrap_profile_name(hermes_home: Path) -> str:
+        profile = (os.environ.get("HERMES_PROFILE") or "").strip()
+        if profile:
+            return profile
+        if hermes_home.parent.name == "profiles" and hermes_home.name:
+            return hermes_home.name
+        return "default"
+
+    @staticmethod
+    def _wrap_arg_value(args: list[str], name: str) -> str | None:
+        prefix = f"{name}="
+        for idx, arg in enumerate(args):
+            if arg == name and idx + 1 < len(args):
+                return args[idx + 1]
+            if arg.startswith(prefix):
+                return arg[len(prefix):]
+        return None
+
+    @staticmethod
+    def _wrap_title(note: str) -> str | None:
+        for line in note.splitlines():
+            if line.startswith("Title:"):
+                title = line.split(":", 1)[1].strip()
+                return title[:80] or None
+        return None
+
+    def _handle_wrap_command(self, cmd_original: str) -> None:
+        """Create a workspace-local handoff note, optionally queueing it in /new."""
+        from hermes_constants import get_hermes_home
+
+        try:
+            mode, generator_args = self._wrap_args(cmd_original)
+        except ValueError as e:
+            _cprint(f"  {e}")
+            return
+
+        hermes_home = get_hermes_home().expanduser()
+        root_home = self._wrap_root_home(hermes_home)
+        profile = self._wrap_profile_name(hermes_home)
+        candidates = [
+            root_home / "scripts" / "handoff.py",
+            Path(os.getcwd()) / ".hermes" / "scripts" / "handoff.py",
+        ]
+        script = next((p for p in candidates if p.exists()), None)
+        if script is None:
+            _cprint("  No local handoff generator found. Expected <HERMES_HOME>/scripts/handoff.py")
+            return
+
+        args = list(generator_args)
+        if "--copy" not in args and "--no-copy" not in args:
+            args.append("--copy")
+        if self._wrap_arg_value(args, "--profile") is None:
+            args.extend(["--profile", profile])
+        if self._wrap_arg_value(args, "--hermes-home") is None:
+            args.extend(["--hermes-home", str(root_home)])
+        if self._wrap_arg_value(args, "--cwd") is None:
+            args.extend(["--cwd", os.getcwd()])
+
+        command = [sys.executable or "python3", str(script)]
+        if mode in {"new", "start"}:
+            command.append(mode)
+        command.extend(args)
+        env = os.environ.copy()
+        env["HERMES_HOME"] = str(root_home)
+        env["HERMES_PROFILE"] = profile
+
+        try:
+            proc = subprocess.run(
+                command,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=30,
+            )
+        except Exception as e:
+            _cprint(f"  Failed to run handoff generator: {e}")
+            return
+
+        if proc.stdout.strip():
+            _cprint(proc.stdout.rstrip())
+        if proc.returncode != 0:
+            if proc.stderr.strip():
+                _cprint(proc.stderr.rstrip())
+            _cprint(f"  Handoff generator exited with status {proc.returncode}")
+            return
+        if mode not in {"new", "start"}:
+            return
+
+        out_arg = self._wrap_arg_value(args, "--out")
+        note_path = Path(out_arg).expanduser() if out_arg else root_home / "handoffs" / "latest.md"
+        try:
+            note = note_path.read_text(encoding="utf-8")
+        except OSError:
+            _cprint(f"  Handoff written, but could not read {note_path}; not starting a new session.")
+            return
+        if not note.strip():
+            _cprint(f"  Handoff at {note_path} is empty; not starting a new session.")
+            return
+
+        self.new_session(title=self._wrap_title(note) or "Session handoff")
+        self._pending_input.put(note)
+        _cprint("  Queued handoff note as the first turn in the new session.")
+
     def _should_handle_model_command_inline(self, text: str, has_images: bool = False) -> bool:
         """Return True when /model should be handled immediately on the UI thread."""
         if not text or has_images or not _looks_like_slash_command(text):
@@ -8608,6 +8743,8 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         elif canonical == "handoff":
             if not self._handle_handoff_command(cmd_original):
                 return False
+        elif canonical == "wrap":
+            self._handle_wrap_command(cmd_original)
         elif canonical == "new":
             # Strip inline-skip tokens (now/--yes/-y) before deriving the title
             # so "/new now My Session" yields title="My Session" instead of

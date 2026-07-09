@@ -3907,6 +3907,9 @@ def generate_launchd_plist() -> str:
         )
     )
 
+    launchd_stdout_path = "/tmp/ai.hermes.gateway.stdout.log"
+    launchd_stderr_path = "/tmp/ai.hermes.gateway.stderr.log"
+
     # Build ProgramArguments array, including --profile when using a named profile
     prog_args = [
         f"<string>{python_path}</string>",
@@ -3963,10 +3966,10 @@ def generate_launchd_plist() -> str:
     <true/>
     
     <key>StandardOutPath</key>
-    <string>{log_dir}/gateway.log</string>
+    <string>{launchd_stdout_path}</string>
     
     <key>StandardErrorPath</key>
-    <string>{log_dir}/gateway.error.log</string>
+    <string>{launchd_stderr_path}</string>
 </dict>
 </plist>
 """
