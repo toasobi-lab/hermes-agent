@@ -157,6 +157,54 @@ def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     )
 
 
+def resolve_role_routing(
+    skills: Optional[Iterable[str]],
+) -> "tuple[Optional[str], Optional[str], Optional[str]]":
+    """Look up (model, provider, reasoning_effort) for a task's skill set.
+
+    Reads ``kanban.role_routing`` from config: a mapping of skill name ->
+    ``{model, provider, reasoning_effort}``. This is how role/skill ->
+    model/effort assignment stays declarative — set the table once in
+    config, and every ``kanban create`` / ``kanban_create`` call that
+    force-loads a matching skill picks up that role's routing
+    automatically, without the caller (human or orchestrator agent) having
+    to spell out ``--model``/``--reasoning`` by hand on every card.
+
+    When a task's ``skills`` list matches more than one configured entry,
+    the first match in ``skills`` order wins — put the more specific skill
+    first (e.g. ``["pro-reviewer", "pro-tester"]``, not the other way
+    round, if a task should route on the reviewer role).
+
+    Returns ``(None, None, None)`` when there's no config, no skills, or no
+    match — callers should only use the result to fill in fields the
+    caller left unset, never to clobber an explicit override.
+    """
+    if not skills:
+        return None, None, None
+    try:
+        from hermes_cli.config import load_config_readonly
+        table = (load_config_readonly() or {}).get("kanban", {}).get(
+            "role_routing"
+        ) or {}
+    except Exception:
+        return None, None, None
+    if not isinstance(table, dict):
+        return None, None, None
+    for name in skills:
+        entry = table.get(str(name))
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("model")
+        provider = entry.get("provider")
+        effort = entry.get("reasoning_effort")
+        model = str(model).strip() if model else None
+        provider = str(provider).strip() if provider else None
+        effort = str(effort).strip() if effort else None
+        if model or provider or effort:
+            return model, provider, effort
+    return None, None, None
+
+
 KNOWN_TOOLSET_NAMES = frozenset(name.casefold() for name in get_toolset_names())
 _IS_WINDOWS = sys.platform == "win32"
 KANBAN_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
@@ -670,6 +718,8 @@ def set_current_board(slug: str) -> Path:
     path = current_board_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(normed + "\n", encoding="utf-8")
+    if "HERMES_KANBAN_BOARD" in os.environ:
+        os.environ["HERMES_KANBAN_BOARD"] = normed
     return path
 
 
@@ -680,6 +730,8 @@ def clear_current_board() -> None:
         current_board_path().unlink()
     except FileNotFoundError:
         pass
+    if "HERMES_KANBAN_BOARD" in os.environ:
+        os.environ["HERMES_KANBAN_BOARD"] = DEFAULT_BOARD
 
 
 def board_dir(board: Optional[str] = None) -> Path:
@@ -3228,6 +3280,20 @@ def create_task(
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     if provider_override and not model_override:
         raise ValueError("provider_override requires a model_override")
+    # Skill/role -> model/effort routing (kanban.role_routing config): fills
+    # in only the fields the caller left unset. An explicit model_override/
+    # provider_override/reasoning_effort argument always wins outright —
+    # this never overrides a caller's own choice, it only removes the need
+    # to repeat the same --model/--reasoning on every card for a role that
+    # already has a standing assignment.
+    if skills and (model_override is None or reasoning_effort is None):
+        _routed_model, _routed_provider, _routed_effort = resolve_role_routing(skills)
+        if model_override is None and _routed_model:
+            model_override = _routed_model
+            if provider_override is None and _routed_provider:
+                provider_override = _routed_provider
+        if reasoning_effort is None and _routed_effort:
+            reasoning_effort = normalize_reasoning_effort(_routed_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
